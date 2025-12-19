@@ -1,0 +1,206 @@
+
+services:
+  # --- Traefik (Edge Router & Observability) ---
+  traefik:
+    image: traefik:v3.6.5
+    container_name: merginmaps-traefik
+    restart: unless-stopped
+    env_file:
+      - .prod.env
+    command:
+      # --- Core Config ---
+      - "--api.insecure=true" # Dashboard on :8080 (optional/insecure)
+      - "--providers.docker=true"
+      - "--providers.docker.exposedbydefault=false"
+
+      # --- Timeouts (Global) ---
+      # Prevent 504 errors on long geodata processing
+      - "--entrypoints.web.transport.respondingtimeouts.readtimeout=${TIMEOUT_SECONDS}s"
+      - "--entrypoints.websecure.transport.respondingtimeouts.readtimeout=${TIMEOUT_SECONDS}s"
+
+      # --- Entrypoints ---
+      - "--entrypoints.web.address=:80"
+      #- "--entrypoints.websecure.address=:443"
+
+      # Global HTTP -> HTTPS Redirect
+      #- "--entrypoints.web.http.redirections.entryPoint.to=websecure"
+      #- "--entrypoints.web.http.redirections.entryPoint.scheme=https"
+
+      # --- OPTION A: Let's Encrypt (Default) ---
+      #- "--certificatesresolvers.myresolver.acme.httpchallenge=true"
+      #- "--certificatesresolvers.myresolver.acme.httpchallenge.entrypoint=web"
+      #- "--certificatesresolvers.myresolver.acme.email=${ACME_EMAIL}"
+      #- "--certificatesresolvers.myresolver.acme.storage=/letsencrypt/acme.json"
+
+      # [DEVELOPMENT] Let's Encrypt Staging Endpoint
+      # Uncomment the line below to use the Staging Server.
+      # - "--certificatesresolvers.myresolver.acme.caserver=https://acme-staging-v02.api.letsencrypt.org/directory"
+
+      # --- OPTION B: Custom Certificates (Uncomment to use) ---
+      # - "--providers.file.directory=/etc/traefik/dynamic"
+      # - "--providers.file.watch=true"
+
+      # --- OBSERVABILITY: Traefik Metrics (Uncomment to use) ---
+      # - "--metrics.prometheus=true"
+      # - "--metrics.prometheus.buckets=0.1,0.3,1.2,5.0"
+      # - "--metrics.prometheus.addEntryPointsLabels=true"
+      # - "--metrics.prometheus.addRoutersLabels=true"
+      # - "--entrypoints.metrics.address=:8082"
+
+    ports:
+      - "8080:80"
+      # - "443:443" # SSL
+      - "8082:8080" # Traefik Dashboard
+      # - "8082:8082" # Prometheus metrics port (Secure via firewall if exposed)
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./letsencrypt:/letsencrypt
+      # - ../common/certs:/etc/traefik/dynamic:ro # Required for Option B
+      # - ../common/certs:/certs:ro                # Required for Option B
+    networks:
+      - merginmaps
+
+  # --- Database ---
+  db:
+    image: postgis/postgis:17-master
+    container_name: mergin-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: mergin # !TODO Change this and also change .prod.env $DB_DATABASE accordingly
+      POSTGRES_USER: postgres # !TODO Change this and also change .prod.env $DB_USER accordingly
+      POSTGRES_PASSWORD: postgres # !TODO Change this and also change .prod.env $DB_PASSWORD accordingly
+    volumes:
+      - ./mergin_db:/var/lib/postgresql/data
+    networks:
+      - merginmaps
+
+  # --- Backend Server (API) ---
+  server:
+    image: lutraconsulting/merginmaps-backend:2025.7.3
+    container_name: merginmaps-server
+    restart: unless-stopped
+    depends_on:
+      - db
+      - redis
+    env_file:
+      - .prod.env
+    environment:
+      MERGIN_BASE_URL: "https://${MERGIN_BASE_URL}"
+      # Sync Gunicorn timeout with Traefik
+      MERGIN_WORKER_TIMEOUT: ${TIMEOUT_SECONDS}
+    command: [ "gunicorn --config config.py application:application" ]
+    volumes:
+      - ./projects:/data
+      - ./diagnostic_logs:/diagnostic_logs
+    networks:
+      - merginmaps
+    labels:
+      - "traefik.enable=true"
+
+      # --- Routing ---
+      - "traefik.http.routers.mergin-server.rule=Host(`${MERGIN_BASE_URL}`) && (PathPrefix(`/v1`) || PathPrefix(`/v2`) || PathPrefix(`/auth`) || PathPrefix(`/ping`))"
+      # - "traefik.http.routers.mergin-server.entrypoints=websecure" # SSL
+      - "traefik.http.routers.mergin-server.entrypoints=web"
+      - "traefik.http.routers.mergin-server.tls=${SSL_ENABLED}"
+      # Remove/Comment next line if using Option B (Custom Certs)
+      # - "traefik.http.routers.mergin-server.tls.certresolver=myresolver"
+
+      # --- Middlewares Definition ---
+      # 1. Upload Limits (5GB+)
+      - "traefik.http.middlewares.limit-buffering.buffering.maxRequestBodyBytes=${UPLOAD_LIMIT_BYTES}"
+      - "traefik.http.middlewares.limit-buffering.buffering.memRequestBodyBytes=104857600" # 100MB RAM buffer
+      # 2. CORS (API)
+      - "traefik.http.middlewares.api-cors.headers.accesscontrolallowmethods=GET,OPTIONS,PUT,POST,DELETE,PATCH"
+      - "traefik.http.middlewares.api-cors.headers.accesscontrolallowheaders=*"
+      - "traefik.http.middlewares.api-cors.headers.accesscontrolalloworiginlist=${CORS_ALLOWED_ORIGINS}"
+      - "traefik.http.middlewares.api-cors.headers.accesscontrolmaxage=100"
+
+      # --- Middleware Chain Assignment ---
+      - "traefik.http.routers.mergin-server.middlewares=limit-buffering,api-cors"
+
+      # --- Backend Config ---
+      - "traefik.http.services.mergin-server.loadbalancer.server.port=5000"
+
+  # --- Frontend Web ---
+  web:
+    image: lutraconsulting/merginmaps-frontend:2025.7.3
+    container_name: merginmaps-web
+    restart: unless-stopped
+    environment:
+      - NGINX_HOST=${MERGIN_BASE_URL}
+    depends_on:
+      - server
+    user: 101:999
+    links:
+      - db
+    env_file:
+      - .prod.env
+    networks:
+      - merginmaps
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.mergin-web.rule=Host(`${MERGIN_BASE_URL}`)"
+      - "traefik.http.routers.mergin-web.entrypoints=web"
+      # - "traefik.http.routers.mergin-web.entrypoints=websecure" # SSL
+      - "traefik.http.routers.mergin-web.tls=${SSL_ENABLED}"
+
+      # --- Middlewares Definition ---
+      # 1. Upload Limits (5GB+)
+      - "traefik.http.middlewares.limit-buffering.buffering.maxRequestBodyBytes=${UPLOAD_LIMIT_BYTES}"
+      - "traefik.http.middlewares.limit-buffering.buffering.memRequestBodyBytes=104857600" # 100MB RAM buffer
+
+      # Remove/Comment next line if using Option B (Custom Certs)
+      #- "traefik.http.routers.mergin-web.tls.certresolver=myresolver"
+      - "traefik.http.routers.mergin-web.middlewares=limit-buffering"
+      - "traefik.http.services.mergin-web.loadbalancer.server.port=8080"
+
+  # --- Redis ---
+  redis:
+    image: redis:6
+    container_name: merginmaps-redis
+    restart: unless-stopped
+    networks:
+      - merginmaps
+
+  # --- Celery Workers ---
+  celery-worker:
+    image: lutraconsulting/merginmaps-backend:2025.7.3
+    command: [ "celery -A application.celery worker --loglevel=info" ]
+    depends_on:
+      - server
+      - redis
+      - celery-beat
+    env_file:
+      - .prod.env
+    user: 901:999
+    environment:
+      - MERGIN_BASE_URL=https://${MERGIN_BASE_URL}
+      - GEVENT_WORKER=0
+      - NO_MONKEY_PATCH=1
+    volumes:
+      - /projects:/data
+    networks:
+      - merginmaps
+
+  celery-beat:
+    image: lutraconsulting/merginmaps-backend:2025.7.3
+    command: [ "celery -A application.celery beat --loglevel=info" ]
+    depends_on:
+      - server
+      - redis
+    env_file:
+      - .prod.env
+    environment:
+      - MERGIN_BASE_URL=https://${MERGIN_BASE_URL}
+      - GEVENT_WORKER=0
+      - NO_MONKEY_PATCH=1
+    volumes:
+      - ./projects:/data
+    networks:
+      - merginmaps
+
+
+networks:
+  merginmaps:
+    name: mergin
+    driver: bridge
